@@ -256,8 +256,8 @@ def export_point_cloud_to_glb(pts3ds_other, colors, conf, cam_dict, outdir, vis_
     # Create camera frustum meshes
     def create_camera_frustum(R, t, focal, pp, scale=0.1):
         """Create a camera frustum mesh."""
-        # Camera center in world coordinates
-        cam_center = -R.T @ t
+        # Camera center in world coordinates (R, t are c2w)
+        cam_center = t
 
         # Define frustum corners in camera coordinates
         # Use a small depth for visualization
@@ -282,10 +282,10 @@ def export_point_cloud_to_glb(pts3ds_other, colors, conf, cam_dict, outdir, vis_
             y_cam = (y - pp[1]) * depth / focal
             corners_cam[i+1] = [x_cam, y_cam, depth]
 
-        # Transform to world coordinates
+        # Transform to world coordinates (R, t are c2w)
         corners_world = np.zeros_like(corners_cam)
         for i, corner in enumerate(corners_cam):
-            corners_world[i] = R.T @ corner + cam_center
+            corners_world[i] = R @ corner + cam_center
 
         # Define frustum edges
         edges = [
