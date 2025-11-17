@@ -9,11 +9,11 @@ image size, device, etc.
 
 Usage:
     python demo.py [--model_path MODEL_PATH] [--seq_path SEQ_PATH] [--size IMG_SIZE]
-                            [--device DEVICE] [--vis_threshold VIS_THRESHOLD] [--output_dir OUT_DIR]
+                            [--device DEVICE] [--vis_threshold VIS_THRESHOLD] [--output_dir OUT_DIR] [--export_glb]
 
 Example:
     python demo.py --model_path src/cut3r_512_dpt_4_64.pth \
-        --seq_path examples/001 --device cuda --size 512
+        --seq_path examples/001 --device cuda --size 512 --export_glb
 """
 
 import os
@@ -29,6 +29,7 @@ import shutil
 from copy import deepcopy
 from add_ckpt_path import add_path_to_dust3r
 import imageio.v2 as iio
+import trimesh
 
 # Set random seed for reproducibility.
 random.seed(42)
@@ -48,7 +49,7 @@ def parse_args():
     parser.add_argument(
         "--seq_path",
         type=str,
-        default="",
+        default="/data/zhanpeng/pySpatial/CUT3R/examples/moreDemo",
         help="Path to the directory containing the image sequence.",
     )
     parser.add_argument(
@@ -66,14 +67,20 @@ def parse_args():
     parser.add_argument(
         "--vis_threshold",
         type=float,
-        default=1.5,
+        default=1,
         help="Visualization threshold for the point cloud viewer. Ranging from 1 to INF",
     )
     parser.add_argument(
         "--output_dir",
         type=str,
-        default="./demo_tmp",
+        default="./result/more_outroom",
         help="value for tempfile.tempdir",
+    )
+    parser.add_argument(
+        "--export_glb",
+        action="store_true",
+        default=True,
+        help="Export point cloud as GLB file for MeshLab visualization",
     )
 
     return parser.parse_args()
@@ -186,6 +193,195 @@ def prepare_input(
     return views
 
 
+def export_point_cloud_to_glb(pts3ds_other, colors, conf, cam_dict, outdir, vis_threshold=1.0):
+    """
+    Export point clouds and cameras to GLB format for visualization in MeshLab.
+
+    Args:
+        pts3ds_other: List of point clouds (each as torch tensor)
+        colors: List of color arrays for each point cloud
+        conf: List of confidence maps
+        cam_dict: Camera parameters dictionary with poses and intrinsics
+        outdir: Output directory
+        vis_threshold: Minimum confidence threshold for points to include
+    """
+    print("Exporting point cloud to GLB format...")
+
+    # Combine all point clouds and colors
+    all_points = []
+    all_colors = []
+
+    for i, (pts, color, confidence) in enumerate(zip(pts3ds_other, colors, conf)):
+        # Convert to numpy if needed
+        if isinstance(pts, torch.Tensor):
+            pts = pts.cpu().numpy()
+        if isinstance(color, torch.Tensor):
+            color = color.cpu().numpy()
+        if isinstance(confidence, torch.Tensor):
+            confidence = confidence.cpu().numpy()
+
+        # Reshape to point cloud format (N, 3)
+        H, W = pts.shape[:2]
+        points = pts.reshape(-1, 3)
+        colors_reshaped = color.reshape(-1, 3)
+        conf_reshaped = confidence.reshape(-1)
+
+        # Filter by confidence threshold
+        valid_mask = conf_reshaped >= vis_threshold
+        valid_points = points[valid_mask]
+        valid_colors = colors_reshaped[valid_mask]
+
+        # Remove invalid points (NaN or inf)
+        finite_mask = np.isfinite(valid_points).all(axis=1)
+        valid_points = valid_points[finite_mask]
+        valid_colors = valid_colors[finite_mask]
+
+        if len(valid_points) > 0:
+            all_points.append(valid_points)
+            # Ensure colors are in [0, 1] range
+            valid_colors = np.clip(valid_colors, 0, 1)
+            all_colors.append(valid_colors)
+
+    if not all_points:
+        print("No valid points found for export.")
+        return
+
+    # Combine all points and colors
+    combined_points = np.vstack(all_points)
+    combined_colors = np.vstack(all_colors)
+
+    # Convert colors to 0-255 range for trimesh
+    combined_colors = (combined_colors * 255).astype(np.uint8)
+
+    # Create camera frustum meshes
+    def create_camera_frustum(R, t, focal, pp, scale=0.1):
+        """Create a camera frustum mesh."""
+        # Camera center in world coordinates
+        cam_center = -R.T @ t
+
+        # Define frustum corners in camera coordinates
+        # Use a small depth for visualization
+        depth = scale * 2
+        img_size = 512  # Approximate image size for frustum
+
+        # Normalized image coordinates for frustum corners
+        corners_2d = np.array([
+            [-img_size/2, -img_size/2],
+            [img_size/2, -img_size/2],
+            [img_size/2, img_size/2],
+            [-img_size/2, img_size/2]
+        ])
+
+        # Convert to camera coordinates
+        corners_cam = np.zeros((5, 3))
+        corners_cam[0] = [0, 0, 0]  # Camera center
+
+        for i, (x, y) in enumerate(corners_2d):
+            # Unproject to camera coordinates
+            x_cam = (x - pp[0]) * depth / focal
+            y_cam = (y - pp[1]) * depth / focal
+            corners_cam[i+1] = [x_cam, y_cam, depth]
+
+        # Transform to world coordinates
+        corners_world = np.zeros_like(corners_cam)
+        for i, corner in enumerate(corners_cam):
+            corners_world[i] = R.T @ corner + cam_center
+
+        # Define frustum edges
+        edges = [
+            [0, 1], [0, 2], [0, 3], [0, 4],  # From center to corners
+            [1, 2], [2, 3], [3, 4], [4, 1]   # Around the frame
+        ]
+
+        return corners_world, edges
+
+    # Create scene with point cloud and cameras
+    scene = trimesh.Scene()
+
+    # Add point cloud
+    if len(combined_points) > 0:
+        point_cloud = trimesh.PointCloud(vertices=combined_points, colors=combined_colors)
+        scene.add_geometry(point_cloud, node_name="point_cloud")
+
+    # Add camera frustums
+    if cam_dict is not None:
+        R_matrices = cam_dict['R']
+        t_vectors = cam_dict['t']
+        focals = cam_dict['focal']
+        pps = cam_dict['pp']
+
+        for i, (R, t, focal, pp) in enumerate(zip(R_matrices, t_vectors, focals, pps)):
+            try:
+                corners, edges = create_camera_frustum(R, t, focal, pp)
+
+                # Create line segments for frustum
+                line_vertices = []
+                line_colors = []
+                for edge in edges:
+                    line_vertices.extend([corners[edge[0]], corners[edge[1]]])
+                    line_colors.extend([[255, 0, 0, 255], [255, 0, 0, 255]])  # Red cameras
+
+                if line_vertices:
+                    # Create cylindrical meshes for each edge to represent the frustum
+                    for j in range(0, len(line_vertices), 2):
+                        start_point = line_vertices[j]
+                        end_point = line_vertices[j+1]
+
+                        # Create a cylinder between the two points
+                        direction = end_point - start_point
+                        length = np.linalg.norm(direction)
+
+                        if length > 0:
+                            # Create cylinder
+                            cylinder = trimesh.creation.cylinder(radius=0.005, height=length)
+
+                            # Align cylinder with the edge direction
+                            # Default cylinder is along Z-axis, we need to rotate it
+                            z_axis = np.array([0, 0, 1])
+                            edge_direction = direction / length
+
+                            # Calculate rotation to align z-axis with edge direction
+                            if not np.allclose(edge_direction, z_axis):
+                                if np.allclose(edge_direction, -z_axis):
+                                    # 180 degree rotation around x-axis
+                                    rotation_matrix = trimesh.transformations.rotation_matrix(np.pi, [1, 0, 0])
+                                else:
+                                    # General case
+                                    axis = np.cross(z_axis, edge_direction)
+                                    axis = axis / np.linalg.norm(axis)
+                                    angle = np.arccos(np.clip(np.dot(z_axis, edge_direction), -1, 1))
+                                    rotation_matrix = trimesh.transformations.rotation_matrix(angle, axis)
+                            else:
+                                rotation_matrix = np.eye(4)
+
+                            # Apply rotation
+                            cylinder.apply_transform(rotation_matrix)
+
+                            # Translate to center between start and end points
+                            center = (start_point + end_point) / 2
+                            translation_matrix = trimesh.transformations.translation_matrix(center)
+                            cylinder.apply_transform(translation_matrix)
+
+                            # Set color to red
+                            cylinder.visual.vertex_colors = [255, 0, 0, 255]
+
+                            scene.add_geometry(cylinder, node_name=f"camera_{i}_edge_{j//2}")
+
+            except Exception as e:
+                print(f"Warning: Could not create frustum for camera {i}: {e}")
+                continue
+
+    # Export scene as GLB
+    os.makedirs(outdir, exist_ok=True)
+    glb_path = os.path.join(outdir, "point_cloud_with_cameras.glb")
+    scene.export(glb_path)
+
+    print(f"Point cloud with cameras exported to: {glb_path}")
+    print(f"Total points exported: {len(combined_points) if len(combined_points) > 0 else 0}")
+    if cam_dict is not None:
+        print(f"Total cameras exported: {len(cam_dict['R'])}")
+
+
 def prepare_output(outputs, outdir, revisit=1, use_pose=True):
     """
     Process inference outputs to generate point clouds and camera parameters for visualization.
@@ -208,9 +404,9 @@ def prepare_output(outputs, outdir, revisit=1, use_pose=True):
     outputs["views"] = outputs["views"][-valid_length:]
 
     pts3ds_self_ls = [output["pts3d_in_self_view"].cpu() for output in outputs["pred"]]
-    pts3ds_other = [output["pts3d_in_other_view"].cpu() for output in outputs["pred"]]
-    conf_self = [output["conf_self"].cpu() for output in outputs["pred"]]
-    conf_other = [output["conf"].cpu() for output in outputs["pred"]]
+    pts3ds_other   = [output["pts3d_in_other_view"].cpu() for output in outputs["pred"]]
+    conf_self      = [output["conf_self"].cpu() for output in outputs["pred"]]
+    conf_other     = [output["conf"].cpu() for output in outputs["pred"]]
     pts3ds_self = torch.cat(pts3ds_self_ls, 0)
 
     # Recover camera poses.
@@ -230,7 +426,7 @@ def prepare_output(outputs, outdir, revisit=1, use_pose=True):
 
     # Estimate focal length based on depth.
     B, H, W, _ = pts3ds_self.shape
-    pp = torch.tensor([W // 2, H // 2], device=pts3ds_self.device).float().repeat(B, 1)
+    pp           = torch.tensor([W // 2, H // 2], device=pts3ds_self.device).float().repeat(B, 1)
     focal = estimate_focal_knowing_depth(pts3ds_self, pp, focal_mode="weiszfeld")
 
     colors = [
@@ -388,6 +584,12 @@ def run_inference(args):
     pts3ds_to_vis = [p.cpu().numpy() for p in pts3ds_other]
     colors_to_vis = [c.cpu().numpy() for c in colors]
     edge_colors = [None] * len(pts3ds_to_vis)
+
+    # Export to GLB if requested
+    if args.export_glb:
+        export_point_cloud_to_glb(
+            pts3ds_other, colors, conf, cam_dict, args.output_dir, args.vis_threshold
+        )
 
     # Create and run the point cloud viewer.
     print("Launching point cloud viewer...")

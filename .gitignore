@@ -2,6 +2,12 @@
 __pycache__/
 *.py[cod]
 
+*jpg
+*.png
+*.glb
+*.npz
+*.npy
+*.JPG
 # C extensions
 *.so
 
